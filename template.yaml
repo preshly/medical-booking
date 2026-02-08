@@ -1,0 +1,421 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Medical Booking System - full architecture on AWS.
+  Lambda functions, API Gateway, DynamoDB tables, and EventBridge rules.
+
+
+Parameters:
+  Env:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, qa, prod]
+    Description: Deployment environment
+
+  DailyQuotaLimit:
+    Type: Number
+    Default: 100
+    Description: Max R1 discounts per IST day
+
+  SimulateBookingFailure:
+    Type: String
+    Default: false
+    AllowedValues: [true, false]
+    Description: Simulate downstream booking failure for testing compensation logic
+
+
+Resources:
+  DiscountQuotaTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'Discount-Quota-${Env}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: date_ist
+          AttributeType: S
+      KeySchema:
+        - AttributeName: date_ist
+          KeyType: HASH
+
+  BookingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'Medical-Clinic-Bookings-${Env}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: booking_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: booking_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'MCB-Lambda-Role-${Env}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaLoggingPolicy
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+            - Effect: Allow
+              Action:
+                - 'logs:CreateLogStream'
+                - 'logs:CreateLogGroup'
+                - 'logs:PutLogEvents'
+              Resource:
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-ValidatePatient-${Env}:*'
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-CheckServices-${Env}:*'
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-ReserveDiscount-${Env}:*'
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-CreateBooking-${Env}:*'
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-CompensateDiscount-${Env}:*'
+                - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MCB-Status-${Env}:*'
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'dynamodb:PutItem'
+                  - 'dynamodb:GetItem'
+                  - 'dynamodb:UpdateItem'
+                Resource:
+                  - !GetAtt DiscountQuotaTable.Arn
+                  - !GetAtt BookingsTable.Arn
+        - PolicyName: EventBridgeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'events:PutEvents'
+                Resource: '*'
+
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'apigw-cloudwatch-logs-role-${Env}'
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ApiGatewayCloudWatchLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                Resource: "*"
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  ValidatePatientFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-ValidatePatient-${Env}'
+      Description: Validates patient information before booking.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: validate/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+
+  CheckServicesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-CheckServices-${Env}'
+      Description: Checks availability of requested medical services.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: check_services/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+
+  ReserveDiscountFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-ReserveDiscount-${Env}'
+      Description: Reserves R1 discount quota if patient is eligible.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: reserve_discount/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+          QUOTA_TABLE: !Ref DiscountQuotaTable
+          DAILY_QUOTA_LIMIT: !Ref DailyQuotaLimit
+
+  CreateBookingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-CreateBooking-${Env}'
+      Description: Creates the booking record and finalizes the appointment.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: create_booking/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+          SIMULATE_BOOKING_FAILURE: !Ref SimulateBookingFailure
+
+  CompensateDiscountFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-CompensateDiscount-${Env}'
+      Description: Compensates reserved discount if booking fails.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: compensate_discount/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+          QUOTA_TABLE: !Ref DiscountQuotaTable
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'MCB-Status-${Env}'
+      Description: API endpoint to check booking status.
+      Handler: handler.lambda_handler
+      Runtime: python3.13
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: status/
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          BOOKING_TABLE: !Ref BookingsTable
+
+  PatientValidatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'MCB-PatientValidationRule-${Env}'
+      Description: Triggers check services when patient validation event occurs.
+      EventPattern:
+        source:
+          - 'medical-clinic-booking'
+        detail-type:
+          - 'PatientValidated'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CheckServicesFunction.Arn
+          Id: CheckServicesTarget
+
+  PricingCalculatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'MCB-PricingCalculatedRule-${Env}'
+      Description: Triggers discount reservation when pricing is calculated.
+      EventPattern:
+        source:
+          - 'medical-clinic-booking'
+        detail-type:
+          - 'PricingCalculated'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ReserveDiscountFunction.Arn
+          Id: ReserveDiscountTarget
+
+  DiscountReservedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'MCB-DiscountDoneRule-${Env}'
+      Description: Triggers booking creation when discount reservation is done.
+      EventPattern:
+        source:
+          - 'medical-clinic-booking'
+        detail-type:
+          - 'DiscountReserved'
+          - 'DiscountSkipped'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CreateBookingFunction.Arn
+          Id: CreateBookingTarget
+
+  BookingFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'MCB-BookingFailedRule-${Env}'
+      Description: Triggers discount compensation when booking fails.
+      EventPattern:
+        source:
+          - 'medical-clinic-booking'
+        detail-type:
+          - 'BookingFailed'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CompensateDiscountFunction.Arn
+          Id: CompensateDiscountTarget
+
+  CheckServicesPermissions:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CheckServicesFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt PatientValidatedRule.Arn
+
+  ReserveDiscountPermissions:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReserveDiscountFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt PricingCalculatedRule.Arn
+
+  CreateBookingPermissions:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CreateBookingFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DiscountReservedRule.Arn
+
+  CompensateDiscountPermissions:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CompensateDiscountFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BookingFailedRule.Arn
+
+  BookingApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub 'MCB-API-${Env}'
+      Description: API Gateway for Medical Clinic Booking System
+
+  BookingsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref BookingApi
+      ParentId: !GetAtt BookingApi.RootResourceId
+      PathPart: bookings
+
+  PostBookingMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref BookingApi
+      ResourceId: !Ref BookingsResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ValidatePatientFunction.Arn}/invocations'
+
+  BookingIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref BookingApi
+      ParentId: !Ref BookingsResource
+      PathPart: '{booking_id}'
+
+  StatusResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref BookingApi
+      ParentId: !Ref BookingIdResource
+      PathPart: status
+
+  GetStatusMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref BookingApi
+      ResourceId: !Ref StatusResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${StatusFunction.Arn}/invocations'
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - PostBookingMethod
+      - GetStatusMethod
+    Properties:
+      RestApiId: !Ref BookingApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref BookingApi
+      StageName: !Ref Env
+      DeploymentId: !Ref ApiDeployment
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          LoggingLevel: INFO
+          DataTraceEnabled: true
+          MetricsEnabled: true
+
+  ApiGatewayValidatePatientInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ValidatePatientFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${BookingApi}/*/POST/bookings'
+
+  ApiGatewayStatusInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref StatusFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${BookingApi}/*/GET/bookings/*/status'
+
+Outputs:
+  ApiEndpoint:
+    Description: "API Gateway endpoint URL for the Medical Booking System"
+    Value: !Sub 'https://${BookingApi}.execute-api.${AWS::Region}.amazonaws.com/${Env}/'
+    Export:
+      Name: !Sub 'MCB-ApiEndpoint-${Env}'
+

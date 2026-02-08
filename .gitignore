@@ -1,0 +1,8 @@
+# Add gitignore files
+
+# Environment variables
+.env
+
+# AWS Deployment artifacts
+package.yaml
+
